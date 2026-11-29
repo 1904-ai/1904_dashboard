@@ -11,11 +11,11 @@
       --hover: #0000000c; --edge: #00000030; --code: #eef1f4; --error: #b42318; --run: #1f7a46; --wait: #8a5d00; --bad: #b42318; }
     * { box-sizing: border-box; }
     body { margin: 0; background: var(--canvas); color: var(--text); font: 400 13px/1.45 system-ui, sans-serif; }
-    header { position: sticky; top: 0; z-index: 1; padding: 14px 18px 12px; background: var(--canvas); border-bottom: 1px solid var(--line); }
+    header { position: sticky; top: 0; z-index: 1; padding: 14px 20px 12px; background: var(--canvas); border-bottom: 1px solid var(--line); }
     h1 { margin: 0; font-size: 16px; font-weight: 650; letter-spacing: -.01em; }
     .header-row { display: flex; align-items: center; gap: 12px; }
     .header-row button { margin-left: auto; }
-    #pause[hidden], #away-section[hidden], #allowances-section[hidden], #history-section[hidden] { display: none; }
+    #pause[hidden], #away-section[hidden], #allowances-section[hidden], #history-section[hidden], #past-runs[hidden], #history[hidden] { display: none; }
     .away { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border: 1px solid var(--wait); border-radius: 8px; background: var(--panel); padding: 8px 12px; }
     .away-title { font-weight: 600; }
     .away-detail { flex: 1 1 240px; color: var(--muted); }
@@ -24,12 +24,12 @@
     details { margin-top: 8px; }
     summary { cursor: pointer; color: var(--muted); }
     #connection { margin: 4px 0 0; color: var(--muted); }
-    main { padding: 4px 18px 24px; }
-    h2 { margin: 18px 0 8px; font-size: 12px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
+    main { padding: 4px 20px 24px; }
+    h2 { margin: 16px 0 8px; font-size: 12px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; color: var(--muted); }
     .empty, .hint { margin: 0 0 8px; color: var(--muted); }
     .empty[hidden] { display: none; }
     ol, ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
-    .run { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 10px 12px; }
+    .run { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 12px 14px; }
     .run-head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
     .badge { flex: none; font-size: 11px; font-weight: 650; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--edge); }
     .run[data-status="running"] .badge { color: var(--run); border-color: currentColor; }
@@ -38,16 +38,30 @@
     .run-title { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
     .run-meta { color: var(--muted); }
     .run-head button { margin-left: auto; }
-    pre { margin: 8px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--code); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    pre { margin: 8px 0 0; padding: 9px 11px; border-radius: 6px; background: var(--code); font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       white-space: pre-wrap; overflow-wrap: anywhere; }
-    .output { max-height: 320px; overflow: auto; }
+    .command { max-height: 180px; overflow: auto; }
+    .output { max-height: 280px; overflow: auto; }
+    #runs .run .output { max-height: max(400px, calc(100vh - 400px)); }
+    #runs .run[data-status="running"] .output { min-height: 260px; }
     .output[hidden] { display: none; }
     .output .stderr { color: var(--error); }
-    .note { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+    .note { margin: 4px 0 0; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
     .note[hidden] { display: none; }
     .outside { color: var(--bad); }
     .result { margin: 6px 0 0; font-weight: 550; }
     .result[hidden] { display: none; }
+    .history-disclosure { margin: 16px 0 0; }
+    .history-summary { display: flex; align-items: center; gap: 8px; padding: 6px 10px; margin: 0 -10px; border-radius: 6px; list-style: none; color: var(--muted); user-select: none; }
+    .history-summary::-webkit-details-marker { display: none; }
+    .history-summary::before { content: "▸"; font-size: 11px; line-height: 1; }
+    .history-disclosure[open] > .history-summary::before { content: "▾"; }
+    .history-summary:hover, .history-summary:focus-visible { background: var(--hover); color: var(--text); }
+    .history-summary:focus-visible { outline: 1px solid currentColor; outline-offset: -1px; }
+    .history-heading { font-size: 12px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase; }
+    .history-count { font-size: 11px; font-weight: 600; color: var(--muted); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--line); }
+    .history-disclosure > .hint { margin: 6px 0 10px; }
+    #past-runs:not([hidden]) + #history:not([hidden]) { margin-top: 10px; }
     .folder { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 8px 12px; }
     .folder-name { font-weight: 600; }
     .folder-path { flex: 1 1 260px; min-width: 0; color: var(--muted); font: 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; overflow-wrap: anywhere; }
@@ -85,9 +99,15 @@
       <ol id="runs"></ol>
     </section>
     <section aria-labelledby="history-title" id="history-section" hidden>
-      <h2 id="history-title">Earlier on this computer</h2>
-      <p class="hint">1904 Desktop keeps its own record of the last 1,000 commands on this computer, with the end of their output.</p>
-      <ol id="history"></ol>
+      <details id="history-details" class="history-disclosure">
+        <summary class="history-summary">
+          <span id="history-title" class="history-heading">Past commands</span>
+          <span id="history-count" class="history-count">0</span>
+        </summary>
+        <p class="hint">1904 Desktop keeps its own record of the last 1,000 commands on this computer, with the end of their output.</p>
+        <ol id="past-runs" hidden></ol>
+        <ol id="history" hidden></ol>
+      </details>
     </section>
     <section aria-labelledby="folders-title">
       <h2 id="folders-title">App folders</h2>

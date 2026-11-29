@@ -7,6 +7,7 @@ const { ipcRenderer } = require('electron');
 // each of those only takes power away. It cannot approve or start anything.
 
 const OUTPUT_MAX = 64 * 1024;
+const ACTIVE_STATUSES = new Set(['waiting', 'starting', 'running']);
 const STATUS = {
   starting: 'Starting',
   running: 'Running',
@@ -141,13 +142,27 @@ function updateCard(card, run) {
   card.result.hidden = !line;
 }
 
-function renderRuns(runs) {
-  const list = document.getElementById('runs');
-  const seen = new Set(runs.map(run => run.id));
-  for (const [id, card] of cards) if (!seen.has(id)) { card.element.remove(); cards.delete(id); }
+let pastRunsCount = 0;
+let historyCount = 0;
+
+function updateHistorySummary() {
+  const total = pastRunsCount + historyCount;
+  document.getElementById('history-section').hidden = total === 0;
+  document.getElementById('history-count').textContent = String(total);
+}
+
+// Show only active runs (or the latest finished run from this session when idle) at the top;
+// earlier finished runs from this session sit inside the collapsed Past commands disclosure.
+function splitRuns(runs) {
+  const active = runs.filter(run => ACTIVE_STATUSES.has(run.status));
+  if (active.length) return { current: active, past: runs.filter(run => !ACTIVE_STATUSES.has(run.status)) };
+  return runs.length ? { current: [runs[0]], past: runs.slice(1) } : { current: [], past: [] };
+}
+
+function renderRunList(list, items) {
   // Cards that are already in place are left alone, so an output pane keeps its scroll position.
   let cursor = list.firstElementChild;
-  for (const run of runs) {
+  for (const run of items) {
     let card = cards.get(run.id);
     if (!card) {
       card = createCard(run);
@@ -157,7 +172,20 @@ function renderRuns(runs) {
     if (card.element === cursor) cursor = cursor.nextElementSibling;
     else list.insertBefore(card.element, cursor);
   }
-  document.getElementById('runs-empty').hidden = runs.length > 0;
+}
+
+function renderRuns(runs) {
+  const currentList = document.getElementById('runs');
+  const pastList = document.getElementById('past-runs');
+  const seen = new Set(runs.map(run => run.id));
+  for (const [id, card] of cards) if (!seen.has(id)) { card.element.remove(); cards.delete(id); }
+  const { current, past } = splitRuns(runs);
+  renderRunList(currentList, current);
+  renderRunList(pastList, past);
+  document.getElementById('runs-empty').hidden = current.length > 0;
+  pastList.hidden = past.length === 0;
+  pastRunsCount = past.length;
+  updateHistorySummary();
 }
 
 let foldersShown;
@@ -244,8 +272,9 @@ function renderHistory(history) {
   const key = JSON.stringify(history.map(run => [run.id, run.status]));
   if (key === historyShown) return;
   historyShown = key;
-  document.getElementById('history-section').hidden = history.length === 0;
-  document.getElementById('history').replaceChildren(...history.map(run => {
+  const list = document.getElementById('history');
+  list.hidden = history.length === 0;
+  list.replaceChildren(...history.map(run => {
     const card = createCard({ ...run, output: [] });
     updateCard(card, run);
     card.stop.remove();
@@ -259,6 +288,8 @@ function renderHistory(history) {
     }
     return card.element;
   }));
+  historyCount = history.length;
+  updateHistorySummary();
 }
 
 function render(state) {
