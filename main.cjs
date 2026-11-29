@@ -16,6 +16,11 @@ const {
   ACCOUNTS_FILE, DEFAULT_PARTITION, MAX_ACCOUNTS,
   accountLabel, createAccountStore, isAccountId, isEmptyPending,
 } = require('./desktop-accounts.cjs');
+const {
+  MAX_WARM_VIEWS, BACKGROUND_REFRESH_INTERVAL_MS, BACKGROUND_REFRESH_TICK_MS,
+  WARM_STARTUP_DELAY_MS, WARM_STAGGER_MS,
+  createAccountViewPool,
+} = require('./desktop-account-views.cjs');
 const { CRASH_WINDOW_MS, retryDelay, isServerFailure, retryTarget, recoveryView } = require('./desktop-recovery.cjs');
 const { installContextMenu } = require('./context-menu.cjs');
 const { taskTabCommand } = require('./task-tab-keys.cjs');
@@ -79,6 +84,13 @@ let dashboardView;
 let dashboardContents;
 let dashboardTheme;
 let accountStore;
+const accountViews = createAccountViewPool({
+  maxWarmViews: MAX_WARM_VIEWS,
+  refreshIntervalMs: BACKGROUND_REFRESH_INTERVAL_MS,
+});
+let backgroundRefreshTimer;
+let warmPreloadTimer;
+let systemSuspended = false;
 const configuredPartitions = new Set();
 const partitionByContents = new WeakMap();
 let taskTitleBar = false;
@@ -257,6 +269,9 @@ function windowPreferencesFor(partition = activePartition()) {
 
 function clearPartitions(partitions) {
   for (const partition of partitions || []) {
+    for (const entry of accountViews.findByPartition(partition)) {
+      disposeViewEntry(entry);
+    }
     try {
       void session.fromPartition(partition).clearStorageData().catch(() => {});
     } catch { /* ignore invalid partition */ }
@@ -667,17 +682,24 @@ function setTaskTitleBar(active) {
   sizeDashboard();
 }
 
+function sizeView(view, win, fullHeight) {
+  if (!win || win.isDestroyed() || !view) return;
+  const [width, height] = win.getContentSize();
+  const y = fullHeight ? 0 : CHROME_HEIGHT;
+  view.setBounds({ x: 0, y, width, height: Math.max(0, height - y) });
+}
+
 function sizeDashboard() {
-  const [width, height] = mainWindow.getContentSize();
-  const y = taskTitleBar ? 0 : CHROME_HEIGHT;
-  dashboardView.setBounds({ x: 0, y, width, height: Math.max(0, height - y) });
+  sizeView(dashboardView, mainWindow, taskTitleBar);
 }
 
 function installChromeHandlers() {
   nativeTheme.on('updated', syncTitleBar);
   ipcMain.on('1904:dashboard-theme', (event, theme) => {
-    if (event.sender !== dashboardContents || event.senderFrame !== event.sender.mainFrame ||
-        !is1904(event.senderFrame?.url) || ![null, 'dark', 'light'].includes(theme)) return;
+    const entry = pooledAccountSender(event);
+    if (!entry || ![null, 'dark', 'light'].includes(theme)) return;
+    entry.chromeState.dashboardTheme = theme;
+    if (event.sender !== dashboardContents) return;
     dashboardTheme = theme;
     syncTitleBar();
   });
@@ -740,47 +762,102 @@ function installChromeHandlers() {
   ipcMain.on('1904:recovery-retry', (event) => {
     if (mainWindow && event.sender === mainWindow.webContents && event.senderFrame === event.sender.mainFrame) retryNow();
   });
+  powerMonitor.on('suspend', () => {
+    systemSuspended = true;
+    clearTimeout(warmPreloadTimer);
+    warmPreloadTimer = undefined;
+  });
   powerMonitor.on('resume', () => {
+    systemSuspended = false;
     if (recovery) { if (recovery.kind !== 'crashed') retryNow(); }
     else if (is1904(dashboardContents?.getURL())) dashboardContents.send('1904:resume');
+    scheduleWarmPreload(WARM_STARTUP_DELAY_MS);
   });
 }
 
-function mountDashboardView(win, initialUrl) {
-  if (!win || win.isDestroyed()) return null;
-  const previousView = dashboardView;
-  const previousContents = dashboardContents;
-  if (previousView) {
-    setTaskTitleBar(false);
-    taskTabKeys = false;
-    taskNavigationReady = false;
-    dashboardTheme = undefined;
-    challengeUrl = undefined;
-    clearTimeout(recovery?.timer);
-    recovery = undefined;
-    sendRecovery();
-    computerInput.reset();
-    closeTaskNoticeWindow();
-    for (const notice of notices.values()) { try { notice.close(); } catch { /* ignore */ } }
-    notices.clear();
-    notified.clear();
-    desktopBrowserBridge?.resetLease();
-    try { win.contentView.removeChildView(previousView); } catch { /* ignore */ }
-    if (previousContents && !previousContents.isDestroyed()) {
-      previousContents.removeAllListeners();
-      previousContents.close();
-    }
+function isWarmReusableUrl(url) {
+  const parsed = webUrl(url);
+  return Boolean(parsed && parsed.origin === ORIGIN && parsed.pathname !== '/login');
+}
+
+function disposeViewEntry(entry, win = mainWindow) {
+  if (!entry) return;
+  entry.detachForeground?.();
+  entry.detachForeground = undefined;
+  if (accountViews.get(entry.accountId) === entry) accountViews.delete(entry.accountId);
+  clearTimeout(entry.chromeState?.recovery?.timer);
+  if (win && !win.isDestroyed() && entry.view) {
+    try { win.contentView.removeChildView(entry.view); } catch { /* ignore */ }
   }
-  const partition = activePartition();
-  installPermissionRules(partition);
-  const palette = PALETTE[activeTheme()];
-  const view = new WebContentsView({
-    webPreferences: { ...windowPreferencesFor(partition), preload: path.join(__dirname, 'dashboard-preload.cjs') },
+  if (entry.contents && !entry.contents.isDestroyed()) {
+    entry.contents.removeAllListeners();
+    entry.contents.close();
+  }
+  if (dashboardView === entry.view) {
+    dashboardView = undefined;
+    dashboardContents = undefined;
+  }
+}
+
+function evictExcessWarmViews() {
+  const activeId = accountStore?.active().id;
+  for (const entry of accountViews.evictable(activeId)) {
+    disposeViewEntry(entry);
+  }
+}
+
+function stopBackgroundRefreshLoop() {
+  clearInterval(backgroundRefreshTimer);
+  backgroundRefreshTimer = undefined;
+  clearTimeout(warmPreloadTimer);
+  warmPreloadTimer = undefined;
+}
+
+function runBackgroundRefreshTick() {
+  if (!mainWindow || mainWindow.isDestroyed() || !accountStore || systemSuspended || !net.isOnline()) return;
+  const activeId = accountStore.active().id;
+  const due = accountViews.nextDueRefresh(activeId);
+  if (!due) return;
+  if (!due.contents || due.contents.isDestroyed() || !isWarmReusableUrl(due.contents.getURL())) {
+    disposeViewEntry(due);
+    return;
+  }
+  accountViews.markRefreshed(due.accountId);
+  due.contents.send('1904:background-refresh');
+}
+
+function startBackgroundRefreshLoop() {
+  if (backgroundRefreshTimer) return;
+  backgroundRefreshTimer = setInterval(runBackgroundRefreshTick, BACKGROUND_REFRESH_TICK_MS);
+}
+
+function warmNextAccount() {
+  warmPreloadTimer = undefined;
+  if (!mainWindow || mainWindow.isDestroyed() || !accountStore || systemSuspended || !net.isOnline()) return;
+  const next = accountViews.nextAccountToWarm({
+    accounts: accountStore.records(),
+    activeId: accountStore.active().id,
   });
-  dashboardView = view;
-  const contents = view.webContents;
-  dashboardContents = contents;
-  partitionByContents.set(contents, partition);
+  if (!next) return;
+  createAccountViewEntry(mainWindow, next, { visible: false, initialUrl: AGENTS });
+  if (accountViews.nextAccountToWarm({ accounts: accountStore.records(), activeId: accountStore.active().id })) {
+    scheduleWarmPreload(WARM_STAGGER_MS);
+  }
+}
+
+function scheduleWarmPreload(delayMs = WARM_STARTUP_DELAY_MS) {
+  clearTimeout(warmPreloadTimer);
+  warmPreloadTimer = undefined;
+  if (!mainWindow || mainWindow.isDestroyed() || !accountStore || systemSuspended || !net.isOnline()) return;
+  if (!accountViews.nextAccountToWarm({ accounts: accountStore.records(), activeId: accountStore.active().id })) return;
+  warmPreloadTimer = setTimeout(warmNextAccount, delayMs);
+}
+
+function attachForegroundListeners(entry, win) {
+  entry.detachForeground?.();
+  const contents = entry.contents;
+  if (!contents || contents.isDestroyed()) return;
+  const before = new Map(contents.eventNames().map(name => [name, new Set(contents.listeners(name))]));
   // Real input reaches these from the operating system; events a page dispatches itself never do.
   contents.on('before-input-event', (_event, input) => computerInput.key(input));
   // Only while the Agents page has said a task's tabs are on screen; otherwise nothing is held back here.
@@ -797,11 +874,6 @@ function mountDashboardView(win, initialUrl) {
   contents.on('did-start-navigation', (details, _url, isInPlace, isMainFrame) => {
     if ((details?.isMainFrame ?? isMainFrame) && !(details?.isSameDocument ?? isInPlace)) computerInput.reset();
   });
-  view.setBackgroundColor(palette.color);
-  win.contentView.addChildView(view);
-  sizeDashboard();
-  syncTitleBar();
-
   contents.on('did-navigate', (_event, url, httpResponseCode) => {
     setTaskTitleBar(false);
     taskTabKeys = false;
@@ -820,11 +892,6 @@ function mountDashboardView(win, initialUrl) {
     // that release their header while the overlay is open, and restores task keys on return to Agents.
     else contents.send('1904:task-title-bar-replay');
   });
-  contents.on('dom-ready', () => {
-    if (contents !== dashboardContents) return;
-    if (is1904(contents.getURL())) void contents.insertCSS(DASHBOARD_CSS).catch(() => {});
-    if (!recovery && win.isFocused()) contents.focus();
-  });
   contents.on('did-fail-load', (_event, code, _description, url, isMainFrame) => {
     if (contents === dashboardContents && isMainFrame && code !== -3 && is1904(url)) startRecovery(net.isOnline() ? 'unreachable' : 'offline', url);
   });
@@ -836,8 +903,172 @@ function mountDashboardView(win, initialUrl) {
     if (repeated) startRecovery('crashed', contents.getURL());
     else loadPage(contents, retryTarget(contents.getURL(), ORIGIN, fallbackUrl()));
   });
+  const attached = [];
+  for (const name of contents.eventNames()) {
+    const seen = before.get(name);
+    for (const fn of contents.listeners(name)) {
+      if (!seen || !seen.has(fn)) attached.push([name, fn]);
+    }
+  }
+  entry.detachForeground = () => {
+    if (!contents.isDestroyed()) {
+      for (const [name, fn] of attached) contents.removeListener(name, fn);
+    }
+  };
+  void win;
+}
+
+function createAccountViewEntry(win, account, { visible = false, initialUrl = null } = {}) {
+  const partition = account.partition;
+  installPermissionRules(partition);
+  const palette = PALETTE[activeTheme()];
+  const view = new WebContentsView({
+    webPreferences: { ...windowPreferencesFor(partition), preload: path.join(__dirname, 'dashboard-preload.cjs') },
+  });
+  const contents = view.webContents;
+  const entry = accountViews.set(account.id, { partition, view, contents, active: visible });
+  partitionByContents.set(contents, partition);
+
+  view.setBackgroundColor(palette.color);
+  win.contentView.addChildView(view);
+  sizeView(view, win, visible ? taskTitleBar : false);
+  view.setVisible(visible);
+
+  // Background lifecycle guards: inactive warm views stay silent and self-clean if signed out, errored, or crashed.
+  contents.on('did-navigate', (_event, url, httpResponseCode) => {
+    if (contents === dashboardContents) return;
+    if (!is1904(url) || isServerFailure(httpResponseCode)) {
+      disposeViewEntry(entry);
+      return;
+    }
+    if (webUrl(url)?.pathname === '/login') {
+      if (accountStore?.markSignedOut(account.id).changed) broadcastAccounts();
+      disposeViewEntry(entry);
+    }
+  });
+  contents.on('dom-ready', () => {
+    if (contents.isDestroyed()) return;
+    if (is1904(contents.getURL())) {
+      void contents.insertCSS(DASHBOARD_CSS).catch(() => {});
+      accountViews.markReady(account.id);
+    }
+    if (contents !== dashboardContents) return;
+    if (!recovery && win.isFocused()) contents.focus();
+    scheduleWarmPreload(WARM_STARTUP_DELAY_MS);
+  });
+  contents.on('did-fail-load', (_event, code, _description, _url, isMainFrame) => {
+    if (contents !== dashboardContents && isMainFrame && code !== -3) disposeViewEntry(entry);
+  });
+  contents.on('render-process-gone', (_event, details) => {
+    if (contents !== dashboardContents && !contents.isDestroyed() && details.reason !== 'clean-exit') disposeViewEntry(entry);
+  });
+  if (visible) attachForegroundListeners(entry, win);
   if (initialUrl) loadPage(contents, initialUrl);
-  return contents;
+  return entry;
+}
+
+function resetForegroundTransients() {
+  computerInput.reset();
+  closeTaskNoticeWindow();
+  for (const notice of notices.values()) { try { notice.close(); } catch { /* ignore */ } }
+  notices.clear();
+  notified.clear();
+  desktopBrowserBridge?.resetLease();
+}
+
+function mountDashboardView(win, initialUrl, { reuseWarm = true, forceReload = false } = {}) {
+  if (!win || win.isDestroyed()) return null;
+  const active = accountStore?.active() || { id: 'default', partition: PARTITION, signedIn: false };
+  const previousEntry = accountViews.findByContents(dashboardContents);
+
+  if (previousEntry && previousEntry.accountId !== active.id) {
+    previousEntry.chromeState = {
+      titleBar: taskTitleBar,
+      dashboardTheme,
+      challengeUrl,
+      recovery,
+    };
+    previousEntry.detachForeground?.();
+    previousEntry.detachForeground = undefined;
+    resetForegroundTransients();
+    const previousAccount = accountStore?.get(previousEntry.accountId);
+    const keepWarm = Boolean(
+      previousAccount?.signedIn &&
+      !recovery &&
+      previousEntry.contents &&
+      !previousEntry.contents.isDestroyed() &&
+      isWarmReusableUrl(previousEntry.contents.getURL()),
+    );
+    if (keepWarm) {
+      previousEntry.view.setVisible(false);
+      accountViews.markInactive(previousEntry.accountId);
+    } else {
+      clearTimeout(recovery?.timer);
+      disposeViewEntry(previousEntry, win);
+    }
+  } else if (previousEntry && previousEntry.accountId === active.id && forceReload) {
+    resetForegroundTransients();
+    clearTimeout(recovery?.timer);
+    disposeViewEntry(previousEntry, win);
+  }
+
+  setTaskTitleBar(false);
+  taskTabKeys = false;
+  taskNavigationReady = false;
+
+  const existing = !forceReload && reuseWarm ? accountViews.get(active.id) : undefined;
+  const canReuse = Boolean(
+    existing &&
+    existing.contents &&
+    !existing.contents.isDestroyed() &&
+    (!initialUrl || isWarmReusableUrl(existing.contents.getURL())),
+  );
+
+  if (canReuse) {
+    dashboardView = existing.view;
+    dashboardContents = existing.contents;
+    attachForegroundListeners(existing, win);
+    accountViews.markActive(existing.accountId);
+    dashboardTheme = existing.chromeState.dashboardTheme;
+    challengeUrl = existing.chromeState.challengeUrl;
+    recovery = existing.chromeState.recovery;
+    if (!recovery && (existing.chromeState.titleBar || isTaskTitleBarHost(existing.contents.getURL()))) {
+      setTaskTitleBar(true);
+    }
+    sizeDashboard();
+    syncTitleBar();
+    sendRecovery();
+    existing.view.setVisible(!recovery);
+    if (!recovery) {
+      if (win.isFocused()) existing.contents.focus();
+      if (isTaskTitleBarHost(existing.contents.getURL())) {
+        existing.contents.send('1904:task-title-bar-replay');
+      }
+    }
+    if (initialUrl && initialUrl !== AGENTS && existing.contents.getURL() !== initialUrl) {
+      loadPage(existing.contents, initialUrl);
+    }
+    evictExcessWarmViews();
+    startBackgroundRefreshLoop();
+    scheduleWarmPreload(WARM_STAGGER_MS);
+    return existing.contents;
+  }
+
+  if (existing) disposeViewEntry(existing, win);
+  dashboardTheme = undefined;
+  challengeUrl = undefined;
+  clearTimeout(recovery?.timer);
+  recovery = undefined;
+  sendRecovery();
+
+  const entry = createAccountViewEntry(win, active, { visible: true, initialUrl });
+  dashboardView = entry.view;
+  dashboardContents = entry.contents;
+  sizeDashboard();
+  syncTitleBar();
+  evictExcessWarmViews();
+  startBackgroundRefreshLoop();
+  return entry.contents;
 }
 
 function createWindow() {
@@ -862,6 +1093,8 @@ function createWindow() {
   win.on('close', () => saveState(stateFile, { bounds: win.getNormalBounds(), maximized: win.isMaximized() }));
 
   win.on('closed', () => {
+    stopBackgroundRefreshLoop();
+    for (const entry of accountViews.clear()) disposeViewEntry(entry, win);
     if (dashboardContents && !dashboardContents.isDestroyed()) dashboardContents.close();
     if (mainWindow === win) {
       mainWindow = undefined;
@@ -927,7 +1160,9 @@ function broadcastAccounts() {
   if (!accountStore) return;
   const snapshot = accountStore.snapshot();
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('1904:chrome-accounts', snapshot);
-  if (dashboardContents && !dashboardContents.isDestroyed()) dashboardContents.send('1904:accounts-changed', snapshot);
+  for (const entry of accountViews.all()) {
+    if (entry.contents && !entry.contents.isDestroyed()) entry.contents.send('1904:accounts-changed', snapshot);
+  }
   installMenu();
 }
 
@@ -939,7 +1174,7 @@ function switchAccount(id, { url = AGENTS, load = true } = {}) {
   const win = showDashboard();
   if (result.changed) {
     loginReturnTo = '/agents';
-    mountDashboardView(win, load ? (result.account.signedIn ? url : `${ORIGIN}/login?returnTo=%2Fagents`) : null);
+    mountDashboardView(win, load ? (result.account.signedIn ? url : `${ORIGIN}/login?returnTo=%2Fagents`) : null, { reuseWarm: load });
   } else if (load && dashboardContents && !dashboardContents.isDestroyed()) {
     dashboardContents.focus();
   }
@@ -963,7 +1198,7 @@ function addAccount() {
   }
   const win = showDashboard();
   loginReturnTo = '/agents';
-  mountDashboardView(win, `${ORIGIN}/login?returnTo=%2Fagents`);
+  mountDashboardView(win, `${ORIGIN}/login?returnTo=%2Fagents`, { reuseWarm: false, forceReload: true });
   broadcastAccounts();
   return accountStore.snapshot();
 }
@@ -994,6 +1229,8 @@ async function removeAccount(id, { confirm = true } = {}) {
     loginReturnTo = '/agents';
     const nextUrl = result.active.signedIn ? AGENTS : `${ORIGIN}/login?returnTo=%2Fagents`;
     mountDashboardView(mainWindow, nextUrl);
+  } else {
+    scheduleWarmPreload(WARM_STAGGER_MS);
   }
   broadcastAccounts();
   return accountStore.snapshot();
@@ -1048,6 +1285,12 @@ function showAccountMenu(coords) {
   menu.popup(options);
 }
 
+function pooledAccountSender(event) {
+  if (!event?.sender || event.sender.isDestroyed()) return undefined;
+  if (event.senderFrame !== event.sender.mainFrame || !is1904(event.senderFrame?.url)) return undefined;
+  return accountViews.findByContents(event.sender);
+}
+
 function isDashboardAccountSender(event) {
   return Boolean(dashboardContents) && !dashboardContents.isDestroyed() &&
     event.sender === dashboardContents && event.senderFrame === event.sender.mainFrame &&
@@ -1055,20 +1298,26 @@ function isDashboardAccountSender(event) {
 }
 
 function installAccountHandlers() {
-  ipcMain.handle('1904:accounts-state', event => (isDashboardAccountSender(event) && accountStore ? accountStore.snapshot() : null));
+  ipcMain.handle('1904:accounts-state', event => (pooledAccountSender(event) && accountStore ? accountStore.snapshot() : null));
   ipcMain.handle('1904:accounts-sync', (event, profile) => {
-    if (!isDashboardAccountSender(event) || !accountStore) return null;
-    const result = accountStore.syncActive(profile);
+    const entry = pooledAccountSender(event);
+    if (!entry || !accountStore) return null;
+    const isActive = event.sender === dashboardContents;
+    const result = isActive ? accountStore.syncActive(profile) : accountStore.syncAccount(entry.accountId, profile);
     if (result.removedPartitions.length) clearPartitions(result.removedPartitions);
-    if (result.deduplicated && mainWindow && !mainWindow.isDestroyed()) {
+    if (isActive && result.deduplicated && mainWindow && !mainWindow.isDestroyed()) {
       mountDashboardView(mainWindow, AGENTS);
     }
     if (result.changed) broadcastAccounts();
+    if (isActive) scheduleWarmPreload(WARM_STAGGER_MS);
     return accountStore.snapshot();
   });
   ipcMain.on('1904:accounts-signed-out', (event) => {
-    if (!isDashboardAccountSender(event) || !accountStore) return;
-    if (accountStore.markSignedOut().changed) broadcastAccounts();
+    const entry = pooledAccountSender(event);
+    if (!entry || !accountStore) return;
+    const changed = accountStore.markSignedOut(entry.accountId).changed;
+    if (entry.contents !== dashboardContents) disposeViewEntry(entry);
+    if (changed) broadcastAccounts();
   });
   ipcMain.handle('1904:accounts-switch', (event, id) => {
     if (!isDashboardAccountSender(event) || !accountStore || !isAccountId(id)) return null;
@@ -2525,6 +2774,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
   // Commands still running on this computer are stopped, and 1904 told, before the app goes.
   app.on('before-quit', (event) => {
+    stopBackgroundRefreshLoop();
     closeTaskNoticeWindow();
     if (computerQuitting || !computerBridge?.busy()) return;
     event.preventDefault();

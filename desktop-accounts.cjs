@@ -283,6 +283,50 @@ function createAccountStore({ file, now = Date.now, randomId = () => `acct_${ran
       return { active: toRecord(current), changed, deduplicated: false, removedPartitions: [] };
     },
 
+    /**
+     * Records signed-in metadata for a specific account slot (including warm background views)
+     * without changing which account is active. Delegates to `syncActive` when `id` is active.
+     */
+    syncAccount(id, input) {
+      if (!isAccountId(id)) return { account: undefined, changed: false, deduplicated: false, removedPartitions: [] };
+      if (id === state.activeId) {
+        const result = this.syncActive(input);
+        return { account: result.active, changed: result.changed, deduplicated: result.deduplicated, removedPartitions: result.removedPartitions };
+      }
+      const target = state.accounts.find(account => account.id === id);
+      if (!target) return { account: undefined, changed: false, deduplicated: false, removedPartitions: [] };
+      const identity = sanitizeIdentity(input);
+      if (!identity.userId && !identity.email) {
+        return { account: toRecord(target), changed: false, deduplicated: false, removedPartitions: [] };
+      }
+      const collision = state.accounts.some(account => {
+        if (account.id === target.id) return false;
+        if (identity.userId && account.userId && account.userId === identity.userId) return true;
+        if (identity.email && account.email && account.email.toLowerCase() === identity.email.toLowerCase()) return true;
+        return false;
+      });
+      if (collision) {
+        return { account: toRecord(target), changed: false, deduplicated: false, removedPartitions: [] };
+      }
+      const next = {
+        userId: identity.userId || target.userId,
+        email: identity.email || target.email,
+        name: identity.name || target.name,
+        workspaceName: identity.workspaceName || target.workspaceName,
+        signedIn: true,
+      };
+      const changed = next.userId !== target.userId || next.email !== target.email ||
+        next.name !== target.name || next.workspaceName !== target.workspaceName || !target.signedIn;
+      Object.assign(target, next);
+      if (changed) save();
+      return { account: toRecord(target), changed, deduplicated: false, removedPartitions: [] };
+    },
+
+    /** Internal records (including `lastUsedAt` and `partition`) for main-process warm-view scheduling. */
+    records() {
+      return state.accounts.map(account => toRecord(account));
+    },
+
     markSignedOut(id = state.activeId) {
       const index = findIndex(id);
       if (index < 0) return { changed: false };
