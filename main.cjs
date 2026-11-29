@@ -1639,7 +1639,7 @@ function showActivity({ focus = true } = {}) {
     return activityWindow;
   }
   const win = new BrowserWindow({
-    title: 'Computer Activity', icon: ICON, width: 760, height: 680, minWidth: 420, minHeight: 320,
+    title: 'Computer Activity', icon: ICON, width: 960, height: 840, minWidth: 420, minHeight: 320,
     backgroundColor: PALETTE[activeTheme()].color, autoHideMenuBar: true, show: false,
     webPreferences: { ...SAFE_PREFERENCES, preload: path.join(__dirname, 'activity-preload.cjs') },
   });

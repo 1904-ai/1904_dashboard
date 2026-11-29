@@ -51,7 +51,8 @@
         "node",
         "--test",
         "test/computer-approval.test.cjs",
-        "test/approval-window-ui.test.cjs"
+        "test/approval-window-ui.test.cjs",
+        "test/activity-window-ui.test.cjs"
       ],
       "automatic": true
     }
