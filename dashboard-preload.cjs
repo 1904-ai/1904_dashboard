@@ -10,6 +10,7 @@ if (process.isMainFrame && window.location.origin === 'https://1904.ai') {
   const tabCommandListeners = new Set();
   const openTaskListeners = new Set();
   const accountsListeners = new Set();
+  const backgroundRefreshListeners = new Set();
   const syncOpenTaskReady = () => {
     ipcRenderer.send('1904:task-navigation-ready', openTaskListeners.size > 0);
   };
@@ -29,6 +30,12 @@ if (process.isMainFrame && window.location.origin === 'https://1904.ai') {
         openTaskListeners.delete(entry);
         syncOpenTaskReady();
       };
+    },
+    onBackgroundRefresh: listener => {
+      if (typeof listener !== 'function') return () => {};
+      const entry = { listener };
+      backgroundRefreshListeners.add(entry);
+      return () => { backgroundRefreshListeners.delete(entry); };
     },
     // Multi-account switching: each account lives in its own isolated Electron partition.
     // The page can read account display info, report the signed-in profile, and ask Desktop
@@ -110,9 +117,20 @@ if (process.isMainFrame && window.location.origin === 'https://1904.ai') {
     deviceInfo: () => ipcRenderer.invoke('1904:device-info'),
   });
   ipcRenderer.on('1904:resume', () => window.dispatchEvent(new Event('shipt:retry-connection')));
+  ipcRenderer.on('1904:background-refresh', () => {
+    window.dispatchEvent(new Event('shipt:background-refresh'));
+    for (const { listener } of [...backgroundRefreshListeners]) {
+      try {
+        listener();
+      } catch (error) {
+        console.error(error);
+      }
+    }
+  });
   ipcRenderer.on('1904:task-title-bar-replay', () => {
     ipcRenderer.send('1904:task-title-bar', titleBarWanted);
     ipcRenderer.send('1904:task-tab-keys', tabKeysWanted);
+    if (openTaskListeners.size > 0) syncOpenTaskReady();
   });
   ipcRenderer.on('1904:task-tab-command', (_event, command) => {
     if (!TAB_COMMANDS.includes(command)) return;

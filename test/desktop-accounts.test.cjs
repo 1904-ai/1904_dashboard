@@ -14,6 +14,11 @@ const {
   isAccountId,
   partitionForAccount,
 } = require('../desktop-accounts.cjs');
+const {
+  MAX_WARM_VIEWS,
+  BACKGROUND_REFRESH_INTERVAL_MS,
+  createAccountViewPool,
+} = require('../desktop-account-views.cjs');
 const { createDesktopBrowserBridge } = require('../browser-bridge.cjs');
 const { startSignIn } = require('../desktop-links.cjs');
 
@@ -203,12 +208,126 @@ test('account labels, initials, addAccount sign-in link, and browser bridge rese
   }
 });
 
-test('main.cjs wires multi-account partition isolation, input gates, and resetLease', () => {
+test('main.cjs wires multi-account partition isolation, warm view pooling, background refresh, input gates, and resetLease', () => {
   const main = readFileSync(path.join(__dirname, '..', 'main.cjs'), 'utf8');
+  const preload = readFileSync(path.join(__dirname, '..', 'dashboard-preload.cjs'), 'utf8');
   assert.match(main, /require\('\.\/desktop-accounts\.cjs'\)/);
+  assert.match(main, /require\('\.\/desktop-account-views\.cjs'\)/);
   assert.match(main, /ipcMain\.handle\('1904:accounts-switch'/);
   assert.match(main, /ipcMain\.handle\('1904:accounts-add'/);
   assert.match(main, /ipcMain\.handle\('1904:accounts-remove'/);
   assert.match(main, /desktopBrowserBridge\?\.resetLease\(\)/);
   assert.match(main, /clearPartitions\(/);
+  assert.match(main, /1904:background-refresh/);
+  assert.match(main, /accountViews\.findByPartition\(/);
+  assert.match(main, /accountStore\.syncAccount\(/);
+  assert.match(preload, /1904:background-refresh/);
+  assert.match(preload, /shipt:background-refresh/);
+  assert.match(preload, /onBackgroundRefresh:/);
+});
+
+test('syncAccount updates background warm account metadata without changing active account', () => {
+  const tmp = tempFile();
+  try {
+    let t = 4000;
+    let seq = 0;
+    const store = createAccountStore({
+      file: tmp.file,
+      now: () => ++t,
+      randomId: () => `acct_${String(++seq).padStart(16, '0')}`,
+    });
+    store.syncActive({ userId: 'u_alice', email: 'alice@example.com', name: 'Alice', workspaceName: 'Acme' });
+    const bob = store.beginAdd();
+    store.syncActive({ userId: 'u_bob', email: 'bob@studio.dev', name: 'Bob', workspaceName: 'Studio' });
+    assert.equal(store.active().id, bob.account.id);
+
+    // Background sync for inactive Alice updates her workspace name without stealing activeId.
+    const bg = store.syncAccount(DEFAULT_ACCOUNT_ID, { userId: 'u_alice', email: 'alice@example.com', name: 'Alice S.', workspaceName: 'Acme Pro' });
+    assert.equal(bg.changed, true);
+    assert.equal(store.active().id, bob.account.id);
+    assert.equal(store.get(DEFAULT_ACCOUNT_ID).workspaceName, 'Acme Pro');
+    assert.equal(store.get(DEFAULT_ACCOUNT_ID).name, 'Alice S.');
+
+    // Colliding identity from an inactive slot is ignored without disturbing active account.
+    const collide = store.syncAccount(DEFAULT_ACCOUNT_ID, { userId: 'u_bob', email: 'bob@studio.dev', name: 'Impostor' });
+    assert.equal(collide.changed, false);
+    assert.equal(store.active().id, bob.account.id);
+    assert.equal(store.get(DEFAULT_ACCOUNT_ID).email, 'alice@example.com');
+
+    // records() exposes partition and lastUsedAt for main-process scheduling while snapshot() never exposes partition.
+    assert.equal(store.records().length, 2);
+    assert.equal(store.records()[0].partition, DEFAULT_PARTITION);
+    assert.equal('partition' in store.snapshot().accounts[0], false);
+  } finally {
+    tmp.cleanup();
+  }
+});
+
+test('account view pool enforces LRU cap, staggers 60s background refreshes, and picks signed-in warm candidates', () => {
+  let clock = 100_000;
+  const pool = createAccountViewPool({
+    maxWarmViews: 3,
+    refreshIntervalMs: BACKGROUND_REFRESH_INTERVAL_MS,
+    now: () => clock,
+  });
+  assert.equal(MAX_WARM_VIEWS, 4);
+  assert.equal(BACKGROUND_REFRESH_INTERVAL_MS, 60_000);
+
+  const cA = { id: 'cA' };
+  const cB = { id: 'cB' };
+  const cC = { id: 'cC' };
+  const cD = { id: 'cD' };
+
+  pool.set('default', { partition: DEFAULT_PARTITION, view: { id: 'vA' }, contents: cA, active: true });
+  pool.markReady('default');
+  clock += 1_000;
+  pool.set('acct_0000000000000001', { partition: 'persist:1904-agents-acct_0000000000000001', view: { id: 'vB' }, contents: cB, active: false });
+  pool.markReady('acct_0000000000000001');
+  clock += 1_000;
+  pool.set('acct_0000000000000002', { partition: 'persist:1904-agents-acct_0000000000000002', view: { id: 'vC' }, contents: cC, active: false });
+  // Not ready yet: must not be selected for background refresh.
+  assert.equal(pool.findByContents(cB).accountId, 'acct_0000000000000001');
+  assert.equal(pool.findByPartition(DEFAULT_PARTITION).length, 1);
+
+  // Before 60s elapses, nothing is due.
+  clock += 58_000;
+  assert.equal(pool.nextDueRefresh('default'), null);
+
+  // Past 60s, ready inactive acct_1 is due (active default is never due, unready acct_2 is skipped).
+  clock += 5_000;
+  const due1 = pool.nextDueRefresh('default');
+  assert.equal(due1?.accountId, 'acct_0000000000000001');
+  pool.markRefreshed(due1.accountId);
+  assert.equal(pool.nextDueRefresh('default'), null);
+
+  // Mark acct_2 ready, advance past interval: acct_2 becomes due; if both are due, picks the oldest one.
+  pool.markReady('acct_0000000000000002');
+  clock += 65_000;
+  const dueOldest = pool.nextDueRefresh('default');
+  assert.equal(dueOldest?.accountId, 'acct_0000000000000001');
+  pool.markRefreshed('acct_0000000000000001');
+  assert.equal(pool.nextDueRefresh('default')?.accountId, 'acct_0000000000000002');
+
+  // Adding a 4th view over cap=3 evicts the oldest inactive view (never the active view).
+  clock += 1_000;
+  pool.markActive('acct_0000000000000002');
+  clock += 1_000;
+  pool.set('acct_0000000000000003', { partition: 'persist:1904-agents-acct_0000000000000003', view: { id: 'vD' }, contents: cD, active: true });
+  const evicted = pool.evictable('acct_0000000000000003');
+  assert.equal(evicted.length, 1);
+  assert.equal(evicted[0].accountId, 'default');
+  assert.notEqual(evicted[0].accountId, 'acct_0000000000000003');
+  pool.delete(evicted[0].accountId);
+
+  // nextAccountToWarm stops when pool is at cap and picks most-recently-used signed-in account when below cap.
+  const accounts = [
+    { id: 'acct_0000000000000003', signedIn: true, lastUsedAt: 500 },
+    { id: 'acct_0000000000000002', signedIn: true, lastUsedAt: 400 },
+    { id: 'default', signedIn: true, lastUsedAt: 350 },
+    { id: 'acct_0000000000000004', signedIn: false, lastUsedAt: 999 },
+    { id: 'acct_0000000000000005', signedIn: true, lastUsedAt: 200 },
+  ];
+  assert.equal(pool.nextAccountToWarm({ accounts, activeId: 'acct_0000000000000003' }), null);
+  pool.delete('acct_0000000000000001');
+  assert.equal(pool.nextAccountToWarm({ accounts, activeId: 'acct_0000000000000003' })?.id, 'default');
 });
