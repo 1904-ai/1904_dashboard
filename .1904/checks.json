@@ -12,7 +12,9 @@
         "test/task-notice.test.cjs",
         "test/desktop-accounts.test.cjs",
         "test/browser-bridge.test.cjs",
-        "test/browser-extension.test.cjs"
+        "test/browser-extension.test.cjs",
+        "test/computer-proof.test.cjs",
+        "test/context-menu.test.cjs"
       ],
       "automatic": true
     },

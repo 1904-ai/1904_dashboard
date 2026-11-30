@@ -452,10 +452,15 @@ function installPermissionRules(partition = activePartition()) {
   configuredPartitions.add(partition);
   const profile = session.fromPartition(partition);
   // One listener per event and session: the sign-in redirect and the message proof share it.
+  // Non-stampable API requests (including GET/HEAD video Range streams) continue synchronously.
   profile.webRequest.onBeforeRequest({ urls: [`${ORIGIN}/login*`, `${ORIGIN}/api/apps/*`] }, (details, callback) => {
     const url = new URL(details.url);
     if (url.pathname.startsWith('/api/')) {
-      void stampMessage(profile, details).finally(() => callback({}));
+      if (computerProof.stampableRequest({ method: details.method, url: details.url, origin: ORIGIN })) {
+        void stampMessage(profile, details).finally(() => callback({}));
+      } else {
+        callback({});
+      }
       return;
     }
     if (details.resourceType === 'mainFrame' && details.method === 'GET' &&
@@ -467,10 +472,16 @@ function installPermissionRules(partition = activePartition()) {
     }
   });
   // No page can send a proof of its own; only a message stamped above leaves with one.
+  // Ordinary requests (including media Range chunks) pass through untouched without rewriting headers.
   profile.webRequest.onBeforeSendHeaders({ urls: [`${ORIGIN}/*`] }, (details, callback) => {
-    const requestHeaders = computerProof.withoutProof(details.requestHeaders);
     const proof = pendingProofs.get(details.id);
     pendingProofs.delete(details.id);
+    const forged = computerProof.hasProofHeader(details.requestHeaders);
+    if (!proof && !forged) {
+      callback({});
+      return;
+    }
+    const requestHeaders = forged ? computerProof.withoutProof(details.requestHeaders) : { ...details.requestHeaders };
     if (proof && fromDashboard(details)) {
       requestHeaders[computerPolicy.COMPUTER_PROOF_HEADER] = proof.header;
       computerMessages?.record(proof.message.messageId, proof.message.taskId, proof.message.appId);
@@ -478,6 +489,14 @@ function installPermissionRules(partition = activePartition()) {
       computerBridge?.messageSent(proof.message.messageId, proof.message.taskId);
     }
     callback({ requestHeaders });
+  });
+  profile.on('will-download', (_event, item) => {
+    const rawName = path.basename(String(item.getFilename() || 'download')).replace(/[\x00-\x1f/\\]/g, '_') || 'download';
+    try {
+      item.setSaveDialogOptions({ defaultPath: path.join(app.getPath('downloads'), rawName) });
+    } catch {
+      // Fall back to Chromium's default save dialog options if downloads path is unavailable.
+    }
   });
   profile.webRequest.onHeadersReceived({ urls: [`${ORIGIN}/*`], types: ['mainFrame'] }, (details, callback) => {
     if (details.webContentsId === dashboardContents?.id) {

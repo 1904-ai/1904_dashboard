@@ -5,7 +5,7 @@ const { tmpdir } = require('node:os');
 const { basename, dirname, join } = require('node:path');
 const { test } = require('node:test');
 const {
-  COMPUTER_STAMP_INPUT_MS, createInputTracker, createMessageLog, messageInBody, proofHeader, proofInput, stampDecision, stampableRequest,
+  COMPUTER_STAMP_INPUT_MS, createInputTracker, createMessageLog, hasProofHeader, messageInBody, proofHeader, proofInput, stampDecision, stampableRequest,
   uploadBody, withoutProof,
 } = require('../computer-proof.cjs');
 
@@ -54,6 +54,8 @@ test('only a POST to 1904’s own agent-workspaces route is ever stamped', () =>
   assert.equal(stampableRequest({ method: 'POST', url: `${ORIGIN}/api/apps/app_123/agent-workspaces`, origin: ORIGIN }), true);
   for (const [method, url] of [
     ['GET', `${ORIGIN}/api/apps/app_123/agent-workspaces`],
+    ['GET', `${ORIGIN}/api/apps/app_123/agent-workspaces/media?workspace=${TASK}&path=public/media/clip.mp4`],
+    ['HEAD', `${ORIGIN}/api/apps/app_123/agent-workspaces/media?workspace=${TASK}&path=public/media/clip.mp4`],
     ['PUT', `${ORIGIN}/api/apps/app_123/agent-workspaces`],
     ['POST', `${ORIGIN}/api/apps/app_123/agent-workspaces?x=1`],
     ['POST', `${ORIGIN}/api/apps/app_123/agent-workspaces/extra`],
@@ -131,9 +133,19 @@ test('the main process stamps only for the dashboard’s main frame, never witho
   assert.match(main, /if \(!computerInput\.decide\(\{ focused: [^}]+\}\)\.stamp\) return computerState\(\);/, 'away mode from the page needs real input too');
 });
 
-test('a proof header a page set itself never leaves', () => {
+test('a proof header a page set itself never leaves, while ordinary media requests pass untouched', () => {
+  assert.equal(hasProofHeader({ Range: 'bytes=0-', Cookie: '__Host-cp_session=abc' }), false);
+  assert.equal(hasProofHeader({ 'X-1904-Computer-Proof': 'forged' }), true);
+  assert.equal(hasProofHeader({ 'x-1904-computer-proof': 'forged' }), true);
   assert.deepEqual(withoutProof({ 'Content-Type': 'application/json', 'X-1904-Computer-Proof': 'forged', 'x-1904-computer-proof': 'forged' }),
     { 'Content-Type': 'application/json' });
+
+  const main = require('node:fs').readFileSync(join(__dirname, '..', 'main.cjs'), 'utf8');
+  assert.match(main, /if \(computerProof\.stampableRequest\(\{ method: details\.method, url: details\.url, origin: ORIGIN \}\)\)/,
+    'non-stampable GET/HEAD media requests bypass async stampMessage');
+  assert.match(main, /if \(!proof && !forged\) \{\s+callback\(\{\}\);\s+return;\s+\}/,
+    'ordinary requests pass through onBeforeSendHeaders without rewriting headers');
+  assert.match(main, /profile\.on\('will-download'[\s\S]*setSaveDialogOptions/);
 });
 
 test('sent messages are kept six hours, survive a restart, and can be cleared', t => {
