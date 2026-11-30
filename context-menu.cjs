@@ -67,6 +67,8 @@ function contextMenuItems(params = {}, { mac = false } = {}) {
       item('Copy Image', 'copy-image', params.hasImageContents !== false),
       ...(isWeb(params.srcURL) ? [item('Copy Image Address', 'copy-text', true, params.srcURL)] : []),
     ]);
+  } else if (params.mediaType === 'video' && isWeb(params.srcURL)) {
+    groups.push([item('Copy Video Address', 'copy-text', true, params.srcURL)]);
   }
 
   if (params.isEditable) {

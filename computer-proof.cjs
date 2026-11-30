@@ -129,6 +129,11 @@ function createInputTracker({ now = Date.now, windowMs = COMPUTER_STAMP_INPUT_MS
   };
 }
 
+/** True when a request already carries the proof header (in any letter case). */
+function hasProofHeader(headers) {
+  return Object.keys(headers || {}).some(name => name.toLowerCase() === COMPUTER_PROOF_HEADER);
+}
+
 /** Drops any proof header a page set itself; only the main process adds one. */
 function withoutProof(headers) {
   return Object.fromEntries(Object.entries(headers || {}).filter(([name]) => name.toLowerCase() !== COMPUTER_PROOF_HEADER));
@@ -195,5 +200,5 @@ function createMessageLog({ file, now = Date.now, keepMs = COMPUTER_OWN_MESSAGE_
 
 module.exports = {
   PROOF_CONTEXT, BODY_MAX, PROOF_KEY, COMPUTER_STAMP_INPUT_MS, proofKeyBytes, proofInput, proofHeader, stampableRequest, messageAppId, uploadBody,
-  messageInBody, stampDecision, createInputTracker, withoutProof, createMessageLog,
+  messageInBody, stampDecision, createInputTracker, hasProofHeader, withoutProof, createMessageLog,
 };

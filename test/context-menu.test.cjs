@@ -65,6 +65,11 @@ test('images can be copied, and a web image address too', () => {
   const inline = contextMenuItems({ mediaType: 'image', hasImageContents: false, srcURL: 'data:image/png;base64,AAAA' });
   assert.deepEqual(labels(inline), ['Copy Image']);
   assert.equal(inline[0].enabled, false);
+  assert.deepEqual(
+    labels(contextMenuItems({ mediaType: 'video', srcURL: 'https://1904.ai/api/apps/app_1/agent-workspaces/media?workspace=a&path=b.webm' })),
+    ['Copy Video Address'],
+  );
+  assert.deepEqual(contextMenuItems({ mediaType: 'video', srcURL: 'blob:https://1904.ai/123' }), []);
 });
 
 test('every choice acts on the page that was right-clicked', () => {
