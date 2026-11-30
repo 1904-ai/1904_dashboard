@@ -1,7 +1,7 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { test } = require('node:test');
-const { readLink, repositorySetupUrl, startSignIn, taskUrl } = require('../desktop-links.cjs');
+const { readLink, repositorySetupUrl, shouldOpenInExternalBrowser, startSignIn, taskUrl } = require('../desktop-links.cjs');
 
 const origin = 'https://1904.ai';
 const task = 'a'.repeat(32);
@@ -67,4 +67,30 @@ test('browser sign-in sends a challenge and accepts only well-formed callback to
   const callback = `app-1904://auth?code=${code}&state=${attempt.state}`;
   assert.deepEqual(readLink(callback, origin), { code, state: attempt.state });
   assert.equal(readLink(`app-1904://auth?code=${code}&state=invalid`, origin), null);
+});
+
+test('non-Agents 1904 links opened in a new window route to the external browser', () => {
+  for (const path of [
+    '/apps/app_123?updateLogin=owner#app-login',
+    '/apps/app_123',
+    '/dashboard',
+    '/documentation/test-accounts',
+    '/terms',
+    '/settings/billing',
+  ]) {
+    assert.equal(shouldOpenInExternalBrowser(origin + path, origin), true, path);
+  }
+  for (const url of [
+    `${origin}/agents`,
+    `${origin}/agents?task=${task}`,
+    `${origin}/agents-beta2`,
+    `${origin}/login`,
+    `${origin}/api/auth/callback`,
+    `${origin}/desktop/sign-in`,
+    'https://1904.ai.example.com/apps/app_123',
+    'https://user:pass@1904.ai/apps/app_123',
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(shouldOpenInExternalBrowser(url, origin), false, url);
+  }
 });

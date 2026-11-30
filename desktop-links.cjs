@@ -3,7 +3,23 @@ const { createHash, randomBytes } = require('node:crypto');
 const SCHEME = 'app-1904';
 const IMPORT_PATH = '/existing-app?desktop=1';
 const TOKEN = /^[a-f0-9]{64}$/;
+const IN_APP_POPUP_PATHS = new Set(['/agents', '/agents-beta2', '/login']);
+const IN_APP_POPUP_PREFIXES = ['/api/auth/', '/desktop/'];
 const token = () => randomBytes(32).toString('hex');
+
+function shouldOpenInExternalBrowser(value, origin) {
+  if (typeof value !== 'string' || value.length > 4096) return false;
+  try {
+    const url = new URL(value);
+    if (url.origin !== origin || url.username || url.password) return false;
+    const pathname = url.pathname.replace(/\/+$/, '') || '/';
+    if (IN_APP_POPUP_PATHS.has(pathname)) return false;
+    if (IN_APP_POPUP_PREFIXES.some(prefix => pathname.startsWith(prefix))) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function taskUrl(value, origin) {
   if (typeof value !== 'string' || value.length > 2048) return null;
@@ -59,4 +75,4 @@ function startSignIn(origin, { addAccount = false } = {}) {
   return { state, verifier, url: url.href, expiresAt: Date.now() + 15 * 60_000 };
 }
 
-module.exports = { SCHEME, IMPORT_PATH, taskUrl, repositorySetupUrl, readLink, startSignIn };
+module.exports = { SCHEME, IMPORT_PATH, taskUrl, repositorySetupUrl, readLink, startSignIn, shouldOpenInExternalBrowser };

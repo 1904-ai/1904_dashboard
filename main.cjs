@@ -10,7 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 const { startUpdater } = require('./updater.cjs');
-const { SCHEME, IMPORT_PATH, taskUrl, repositorySetupUrl, readLink, startSignIn } = require('./desktop-links.cjs');
+const { SCHEME, IMPORT_PATH, taskUrl, repositorySetupUrl, readLink, startSignIn, shouldOpenInExternalBrowser } = require('./desktop-links.cjs');
 const { readState, saveState, windowOptions } = require('./desktop-state.cjs');
 const {
   ACCOUNTS_FILE, DEFAULT_PARTITION, MAX_ACCOUNTS,
@@ -358,6 +358,12 @@ async function openCopiedLink() {
   else loadPage(dashboardContents, url.href);
 }
 
+function childWindowBounds() {
+  const saved = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getNormalBounds() : null;
+  const bounds = windowOptions(saved, screen.getAllDisplays(), screen.getPrimaryDisplay(), { width: 640, height: 500 });
+  return { width: bounds.width, height: bounds.height, minWidth: bounds.minWidth, minHeight: bounds.minHeight };
+}
+
 function installNavigationRules(contents) {
   contents.on('will-attach-webview', (event) => event.preventDefault());
   contents.on('will-navigate', (event) => {
@@ -393,10 +399,20 @@ function installNavigationRules(contents) {
   });
   contents.setWindowOpenHandler(({ url }) => {
     if (is1904(url)) {
+      if (is1904(contents.getURL()) && shouldOpenInExternalBrowser(url, ORIGIN)) {
+        openBrowser(url);
+        return { action: 'deny' };
+      }
       const partition = partitionByContents.get(contents) || activePartition();
       return {
         action: 'allow',
-        overrideBrowserWindowOptions: { autoHideMenuBar: true, icon: ICON, webPreferences: windowPreferencesFor(partition) },
+        overrideBrowserWindowOptions: {
+          ...childWindowBounds(),
+          backgroundColor: PALETTE[activeTheme()].color,
+          autoHideMenuBar: true,
+          icon: ICON,
+          webPreferences: windowPreferencesFor(partition),
+        },
       };
     }
     const target = webUrl(url);
