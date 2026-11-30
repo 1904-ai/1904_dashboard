@@ -90,3 +90,65 @@ test('older dashboards may still release and reacquire the title bar in Settings
   f.request('1904:task-title-bar', true);
   assert.equal(f.context.taskTitleBar, true);
 });
+
+test('window open handler opens App login in the external browser and sizes in-app popups', () => {
+  const { shouldOpenInExternalBrowser } = require('../desktop-links.cjs');
+  const { windowOptions } = require('../desktop-state.cjs');
+  const opened = [];
+  let windowOpenHandler;
+  let currentUrl = 'https://1904.ai/agents?app=shop';
+  const contents = {
+    getURL: () => currentUrl,
+    on: () => {},
+    setWindowOpenHandler: (fn) => { windowOpenHandler = fn; },
+  };
+  const context = vm.createContext({
+    URL,
+    ORIGIN: 'https://1904.ai',
+    ICON: 'icon.png',
+    PALETTE: { dark: { color: '#121416' }, light: { color: '#f6f8fa' } },
+    SOCIAL_AUTH: new Set(),
+    webUrl: href => { try { return new URL(href); } catch { return null; } },
+    is1904: href => { try { return new URL(href).origin === 'https://1904.ai'; } catch { return false; } },
+    shouldOpenInExternalBrowser,
+    windowOptions,
+    screen: {
+      getAllDisplays: () => [{ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }],
+      getPrimaryDisplay: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1080 } }),
+    },
+    mainWindow: { isDestroyed: () => false, getNormalBounds: () => ({ x: 80, y: 60, width: 1320, height: 880 }) },
+    dashboardContents: contents,
+    partitionByContents: new WeakMap(),
+    activePartition: () => 'persist:1904',
+    activeTheme: () => 'dark',
+    windowPreferencesFor: partition => ({ sandbox: true, partition }),
+    openBrowser: url => opened.push(url),
+    readLink: () => null,
+    handleLink: () => false,
+    repositorySetupUrl: () => null,
+    explainSocialSignIn: () => {},
+  });
+  const start = source.indexOf('function childWindowBounds(');
+  const end = source.indexOf('\n// Use My Computer', start);
+  vm.runInContext(source.slice(start, end), context);
+  context.installNavigationRules(contents);
+
+  const appLoginUrl = 'https://1904.ai/apps/app_123?updateLogin=owner#app-login';
+  assert.equal(windowOpenHandler({ url: appLoginUrl }).action, 'deny');
+  assert.deepEqual(opened, [appLoginUrl]);
+
+  const inApp = windowOpenHandler({ url: 'https://1904.ai/agents?task=' + 'a'.repeat(32) });
+  assert.equal(inApp.action, 'allow');
+  assert.equal(inApp.overrideBrowserWindowOptions.width, 1320);
+  assert.equal(inApp.overrideBrowserWindowOptions.height, 880);
+  assert.equal(inApp.overrideBrowserWindowOptions.minWidth, 640);
+  assert.equal(inApp.overrideBrowserWindowOptions.minHeight, 500);
+  assert.equal(inApp.overrideBrowserWindowOptions.backgroundColor, '#121416');
+
+  // Untrusted current page cannot open external browser.
+  currentUrl = 'https://evil.example/page';
+  opened.length = 0;
+  const fromUntrusted = windowOpenHandler({ url: appLoginUrl });
+  assert.equal(opened.length, 0);
+  assert.equal(fromUntrusted.action, 'allow');
+});
