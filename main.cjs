@@ -22,6 +22,7 @@ const {
   createAccountViewPool,
 } = require('./desktop-account-views.cjs');
 const { CRASH_WINDOW_MS, retryDelay, isServerFailure, retryTarget, recoveryView } = require('./desktop-recovery.cjs');
+const { createWakeCoordinator } = require('./desktop-wake.cjs');
 const { installContextMenu } = require('./context-menu.cjs');
 const { taskTabCommand } = require('./task-tab-keys.cjs');
 const { findBarBounds } = require('./find-in-page.cjs');
@@ -901,16 +902,36 @@ function installChromeHandlers() {
   ipcMain.on('1904:recovery-retry', (event) => {
     if (mainWindow && event.sender === mainWindow.webContents && event.senderFrame === event.sender.mainFrame) retryNow();
   });
+  const wakeCoordinator = createWakeCoordinator({
+    isOnline: () => net.isOnline(),
+    closeConnections: () => {
+      const ses = dashboardContents && !dashboardContents.isDestroyed() ? dashboardContents.session : undefined;
+      return ses && typeof ses.closeAllConnections === 'function' ? ses.closeAllConnections() : undefined;
+    },
+    notifyResume: () => {
+      if (systemSuspended) return;
+      if (recovery) { if (recovery.kind !== 'crashed') retryNow(); }
+      else if (dashboardContents && !dashboardContents.isDestroyed() && is1904(dashboardContents.getURL())) {
+        dashboardContents.send('1904:resume');
+      }
+    },
+  });
   powerMonitor.on('suspend', () => {
     systemSuspended = true;
+    wakeCoordinator.onSuspend();
     clearTimeout(warmPreloadTimer);
     warmPreloadTimer = undefined;
   });
   powerMonitor.on('resume', () => {
     systemSuspended = false;
-    if (recovery) { if (recovery.kind !== 'crashed') retryNow(); }
-    else if (is1904(dashboardContents?.getURL())) dashboardContents.send('1904:resume');
+    wakeCoordinator.onResume();
     scheduleWarmPreload(WARM_STARTUP_DELAY_MS);
+  });
+  powerMonitor.on('lock-screen', () => {
+    wakeCoordinator.onLockScreen();
+  });
+  powerMonitor.on('unlock-screen', () => {
+    wakeCoordinator.onUnlockScreen();
   });
 }
 
