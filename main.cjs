@@ -32,6 +32,8 @@ const {
 } = require('./task-notice.cjs');
 const { installScreenCapture } = require('./screen-capture.cjs');
 const { installSnippetCapture } = require('./snippet-capture.cjs');
+const { createMicrophonePermission } = require('./microphone-permission.cjs');
+const microphonePermission = createMicrophonePermission({ systemPreferences });
 const computerPolicy = require('./computer-policy.cjs');
 const { connectPrompt, resumePrompt, createComputerLink, pairComputer } = require('./computer-link.cjs');
 const { createDesktopBrowserBridge, maskPairingCode } = require('./browser-bridge.cjs');
@@ -537,16 +539,26 @@ function installPermissionRules(partition = activePartition()) {
   profile.setPermissionCheckHandler((contents, permission, origin, details) => {
     if (permission === 'display-capture') return screenCaptureAllowed(contents, origin, details.isMainFrame);
     if (!is1904(contents?.getURL()) || !is1904(origin) || !details.isMainFrame) return false;
-    return ordinaryPermissions.has(permission) || (permission === 'media' && details.mediaType === 'audio');
+    if (permission === 'media' && details.mediaType === 'audio') return microphonePermission.check();
+    return ordinaryPermissions.has(permission);
   });
   profile.setPermissionRequestHandler((contents, permission, callback, details) => {
     if (permission === 'display-capture') {
       callback(screenCaptureAllowed(contents, details.requestingUrl, details.isMainFrame));
       return;
     }
-    const trusted = is1904(contents?.getURL()) && is1904(details.requestingUrl) && details.isMainFrame;
+    const isTrusted = () => Boolean(
+      !contents?.isDestroyed?.() &&
+      is1904(contents?.getURL()) &&
+      is1904(details.requestingUrl) &&
+      details.isMainFrame,
+    );
     const audioOnly = permission === 'media' && details.mediaTypes?.length === 1 && details.mediaTypes[0] === 'audio';
-    callback(Boolean(trusted && (ordinaryPermissions.has(permission) || audioOnly)));
+    if (audioOnly) {
+      microphonePermission.request(isTrusted, callback);
+      return;
+    }
+    callback(Boolean(isTrusted() && ordinaryPermissions.has(permission)));
   });
 }
 
