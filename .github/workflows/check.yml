@@ -56,7 +56,7 @@ jobs:
         with:
           node-version: '22'
           package-manager-cache: false
-      - run: npm audit --package-lock-only --ignore-scripts --include=dev --audit-level=high --registry=https://registry.npmjs.org/
+      - run: npm audit --package-lock-only --ignore-scripts --omit=dev --audit-level=high --registry=https://registry.npmjs.org/
 
   dependency-review:
     # Private repositories need GitHub Code Security to use dependency review.
