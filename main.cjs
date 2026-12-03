@@ -24,6 +24,7 @@ const {
 const { CRASH_WINDOW_MS, retryDelay, isServerFailure, retryTarget, recoveryView } = require('./desktop-recovery.cjs');
 const { installContextMenu } = require('./context-menu.cjs');
 const { taskTabCommand } = require('./task-tab-keys.cjs');
+const { findBarBounds } = require('./find-in-page.cjs');
 const {
   TASK_NOTICE_DEFAULT_HEIGHT, TASK_NOTICE_HIDE_MS, TASK_NOTICE_WIDTH,
   createTaskNoticeController, normalizeTaskNotice, noticeBounds,
@@ -59,6 +60,7 @@ const DEPLOY_PAGE = path.join(__dirname, 'deploy.html');
 const SECRET_PAGE = path.join(__dirname, 'secret.html');
 const BROWSER_CONNECT_PAGE = path.join(__dirname, 'browser-connect.html');
 const TASK_NOTICE_PAGE = path.join(__dirname, 'task-notice.html');
+const FIND_BAR_PAGE = path.join(__dirname, 'find-bar.html');
 // The prompt takes no Run until it has been in front this long, and opens only after a pause in the
 // person's typing and clicking in the dashboard (or after the longest wait), so no key press or click
 // meant for something else can answer it.
@@ -104,6 +106,10 @@ let taskNoticeLoaded;
 let taskNoticeHideTimer;
 let taskNoticeHeight = TASK_NOTICE_DEFAULT_HEIGHT;
 let taskNoticeController;
+let findView;
+let findViewLoaded;
+let findOpen = false;
+let findQuery = '';
 let signInPromptOpen = false;
 let signInAttempt;
 let queuedLink;
@@ -569,6 +575,9 @@ function syncTitleBar() {
   if (taskNoticeWindow && !taskNoticeWindow.isDestroyed()) {
     taskNoticeWindow.webContents.send('1904:task-notice-theme', theme);
   }
+  if (findView && !findView.webContents.isDestroyed()) {
+    findView.webContents.send('1904:find-theme', theme);
+  }
   if (!mainWindow || mainWindow.isDestroyed()) return;
   mainWindow.setBackgroundColor(palette.color);
   if (process.platform !== 'darwin') mainWindow.setTitleBarOverlay({ ...palette, height: CHROME_HEIGHT });
@@ -726,6 +735,78 @@ function sizeView(view, win, fullHeight) {
 
 function sizeDashboard() {
   sizeView(dashboardView, mainWindow, taskTitleBar);
+  sizeFindBar();
+}
+
+function isFindBarPage(url) {
+  try {
+    const file = fileURLToPath(url);
+    return process.platform === 'win32' ? file.toLowerCase() === FIND_BAR_PAGE.toLowerCase() : file === FIND_BAR_PAGE;
+  } catch {
+    return false;
+  }
+}
+
+function isFindBarSender(event) {
+  return Boolean(findView) && !findView.webContents.isDestroyed() && event.sender === findView.webContents &&
+    event.senderFrame === event.sender.mainFrame && isFindBarPage(event.senderFrame?.url);
+}
+
+function sizeFindBar() {
+  if (!mainWindow || mainWindow.isDestroyed() || !findView) return;
+  findView.setBounds(findBarBounds(mainWindow.getContentSize(), { fullHeight: taskTitleBar, chromeHeight: CHROME_HEIGHT }));
+}
+
+function ensureFindView() {
+  if (!mainWindow || mainWindow.isDestroyed()) return null;
+  if (findView && !findView.webContents.isDestroyed()) return findView;
+  const view = new WebContentsView({
+    webPreferences: { ...SAFE_PREFERENCES, preload: path.join(__dirname, 'find-bar-preload.cjs') },
+  });
+  findView = view;
+  mainWindow.contentView.addChildView(view);
+  sizeFindBar();
+  view.setVisible(false);
+  findViewLoaded = view.webContents.loadFile(FIND_BAR_PAGE).catch(() => {});
+  view.webContents.on('dom-ready', () => {
+    if (!view.webContents.isDestroyed()) view.webContents.send('1904:find-theme', activeTheme());
+  });
+  return view;
+}
+
+function openFindBar() {
+  if (!mainWindow || mainWindow.isDestroyed() || !dashboardContents || dashboardContents.isDestroyed() || recovery) return;
+  const view = ensureFindView();
+  if (!view) return;
+  findOpen = true;
+  mainWindow.contentView.addChildView(view);
+  sizeFindBar();
+  view.setVisible(true);
+  const focus = () => {
+    if (!findOpen || !findView || findView.webContents.isDestroyed()) return;
+    findView.webContents.send('1904:find-theme', activeTheme());
+    findView.webContents.focus();
+    findView.webContents.send('1904:find-focus', { query: findQuery });
+    if (findQuery && dashboardContents && !dashboardContents.isDestroyed()) {
+      dashboardContents.findInPage(findQuery, { forward: true, findNext: false });
+    }
+  };
+  if (findViewLoaded) void findViewLoaded.then(focus);
+  else focus();
+}
+
+function closeFindBar({ focusDashboard = true } = {}) {
+  if (!findOpen) return;
+  findOpen = false;
+  if (findView && !findView.webContents.isDestroyed()) {
+    findView.setVisible(false);
+  }
+  if (dashboardContents && !dashboardContents.isDestroyed()) {
+    try { dashboardContents.stopFindInPage('clearSelection'); } catch { /* ignore */ }
+    if (focusDashboard && mainWindow && !mainWindow.isDestroyed() && mainWindow.isFocused()) {
+      dashboardContents.focus();
+    }
+  }
 }
 
 function installChromeHandlers() {
@@ -751,6 +832,29 @@ function installChromeHandlers() {
   ipcMain.on('1904:task-title-bar-menu', (event) => {
     if (!taskTitleBar || !isTaskTitleBarSender(event)) return;
     Menu.getApplicationMenu()?.popup({ window: mainWindow, x: process.platform === 'darwin' ? 82 : 12, y: CHROME_HEIGHT });
+  });
+  ipcMain.on('1904:find-open', (event) => {
+    if (event.sender !== dashboardContents || event.senderFrame !== event.sender.mainFrame || !is1904(event.senderFrame?.url)) return;
+    openFindBar();
+  });
+  ipcMain.on('1904:find-query', (event, rawText) => {
+    if (!isFindBarSender(event) || !dashboardContents || dashboardContents.isDestroyed()) return;
+    const text = typeof rawText === 'string' ? rawText.slice(0, 500) : '';
+    findQuery = text;
+    if (!text) {
+      try { dashboardContents.stopFindInPage('clearSelection'); } catch { /* ignore */ }
+      findView?.webContents.send('1904:find-result', { activeMatchOrdinal: 0, matches: 0, hasQuery: false });
+      return;
+    }
+    dashboardContents.findInPage(text, { forward: true, findNext: false });
+  });
+  ipcMain.on('1904:find-step', (event, direction) => {
+    if (!isFindBarSender(event) || !findQuery || !dashboardContents || dashboardContents.isDestroyed()) return;
+    dashboardContents.findInPage(findQuery, { forward: direction !== 'previous', findNext: true });
+  });
+  ipcMain.on('1904:find-close', (event) => {
+    if (!isFindBarSender(event)) return;
+    closeFindBar({ focusDashboard: true });
   });
   ipcMain.on('1904:task-navigation-ready', (event, ready) => {
     if (event.sender === dashboardContents && event.senderFrame === event.sender.mainFrame &&
@@ -909,10 +1013,19 @@ function attachForegroundListeners(entry, win) {
   contents.on('did-start-navigation', (details, _url, isInPlace, isMainFrame) => {
     if ((details?.isMainFrame ?? isMainFrame) && !(details?.isSameDocument ?? isInPlace)) computerInput.reset();
   });
+  contents.on('found-in-page', (_event, result) => {
+    if (!findOpen || contents !== dashboardContents || !findView || findView.webContents.isDestroyed()) return;
+    findView.webContents.send('1904:find-result', {
+      activeMatchOrdinal: result?.activeMatchOrdinal ?? 0,
+      matches: result?.matches ?? 0,
+      hasQuery: Boolean(findQuery),
+    });
+  });
   contents.on('did-navigate', (_event, url, httpResponseCode) => {
     setTaskTitleBar(false);
     taskTabKeys = false;
     taskNavigationReady = false;
+    closeFindBar({ focusDashboard: false });
     if (!is1904(url)) return;
     // Not emitted for Chromium's own error pages, so this is always a real answer from 1904.
     if (isServerFailure(httpResponseCode) && url !== challengeUrl) startRecovery('unavailable', url);
@@ -1004,6 +1117,7 @@ function createAccountViewEntry(win, account, { visible = false, initialUrl = nu
 
 function resetForegroundTransients() {
   computerInput.reset();
+  closeFindBar({ focusDashboard: false });
   closeTaskNoticeWindow();
   for (const notice of notices.values()) { try { notice.close(); } catch { /* ignore */ } }
   notices.clear();
@@ -1136,6 +1250,10 @@ function createWindow() {
       dashboardView = undefined;
       dashboardContents = undefined;
       dashboardTheme = undefined;
+      if (findView && !findView.webContents.isDestroyed()) findView.webContents.close();
+      findView = undefined;
+      findViewLoaded = undefined;
+      findOpen = false;
       taskTitleBar = false;
       taskTabKeys = false;
       taskNavigationReady = false;
@@ -1405,6 +1523,8 @@ function installMenu() {
       { label: 'Actual Size', accelerator: 'CmdOrCtrl+0', click: () => dashboardContents?.setZoomLevel(0) },
       { label: 'Zoom In', accelerator: 'CmdOrCtrl+=', click: () => dashboardContents?.setZoomLevel(Math.min(3, dashboardContents.getZoomLevel() + 0.5)) },
       { label: 'Zoom Out', accelerator: 'CmdOrCtrl+-', click: () => dashboardContents?.setZoomLevel(Math.max(-2, dashboardContents.getZoomLevel() - 0.5)) },
+      { type: 'separator' },
+      { label: 'Find in Page…', click: () => openFindBar() },
       { role: 'togglefullscreen' },
     ] },
     { role: 'windowMenu' },

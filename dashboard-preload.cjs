@@ -162,6 +162,19 @@ if (process.isMainFrame && window.location.origin === 'https://1904.ai') {
       }
     }
   });
+  // In-page Find fallback: when the dashboard declines Ctrl/Cmd+F (e.g. New Task, evidence panel,
+  // overview, or Settings), open 1904 Desktop's own Find bar after synchronous page handlers run.
+  window.addEventListener('keydown', event => {
+    if (event.isComposing || event.repeat || event.altKey || event.shiftKey) return;
+    const mac = process.platform === 'darwin';
+    if (mac ? (!event.metaKey || event.ctrlKey) : (!event.ctrlKey || event.metaKey)) return;
+    const key = typeof event.key === 'string' ? event.key : '';
+    const isF = /^[f]$/i.test(key) || event.code === 'KeyF';
+    if (!isF) return;
+    queueMicrotask(() => {
+      if (!event.defaultPrevented) ipcRenderer.send('1904:find-open');
+    });
+  });
   window.addEventListener('DOMContentLoaded', () => {
     let previousTheme;
     let scheduled = false;

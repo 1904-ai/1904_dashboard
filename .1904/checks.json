@@ -15,7 +15,8 @@
         "test/browser-bridge.test.cjs",
         "test/browser-extension.test.cjs",
         "test/computer-proof.test.cjs",
-        "test/context-menu.test.cjs"
+        "test/context-menu.test.cjs",
+        "test/find-in-page.test.cjs"
       ],
       "automatic": true
     },
