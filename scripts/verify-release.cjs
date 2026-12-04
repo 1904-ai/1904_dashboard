@@ -76,6 +76,10 @@ async function verify() {
       executable = join(bundle, 'Contents', 'MacOS', productName);
       resources = join(bundle, 'Contents', 'Resources');
       run('codesign', ['--verify', '--deep', '--strict', bundle]);
+      const entitlements = spawnSync('codesign', ['-d', '--entitlements', ':-', bundle], { encoding: 'utf8' });
+      assert.equal(entitlements.status, 0, 'codesign entitlements check failed');
+      assert.ok(entitlements.stdout.includes('<key>com.apple.security.device.audio-input</key>'),
+        'Signed Mac app is missing the com.apple.security.device.audio-input entitlement');
       run('xcrun', ['stapler', 'validate', bundle]);
       run('spctl', ['--assess', '--type', 'execute', bundle]);
       const binary = spawnSync('lipo', ['-archs', executable], { encoding: 'utf8' });
